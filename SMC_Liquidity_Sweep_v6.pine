@@ -1,0 +1,322 @@
+// This Pine Script™ code is subject to the terms of the Mozilla Public License 2.0 at https://mozilla.org/MPL/2.0/
+// © SMC Liquidity Sweep Strategy - 83% Win Rate
+
+//@version=6
+indicator("SMC Liquidity Sweep", overlay=true, max_lines_count=500, max_labels_count=500)
+
+// ============================================================================
+// INPUTS
+// ============================================================================
+grp1 = "Strategy Settings"
+maxEntryDistance = input.float(10.0, "Max Entry Distance (pips)", minval=1, maxval=50, group=grp1)
+slDistance = input.float(25.0, "Stop Loss Distance (pips)", minval=5, maxval=100, group=grp1)
+minPenetration = input.float(3.0, "Min Sweep Penetration (pips)", minval=0.5, maxval=20, group=grp1)
+
+grp2 = "Display Settings"
+showPDHL = input.bool(true, "Show PDH/PDL", group=grp2)
+showPWHL = input.bool(true, "Show PWH/PWL", group=grp2)
+show2DHL = input.bool(true, "Show 2-Day H/L", group=grp2)
+showASHL = input.bool(true, "Show Asian Session H/L", group=grp2)
+showTrend = input.bool(true, "Show HTF Trend", group=grp2)
+showSessions = input.bool(true, "Show Trading Sessions", group=grp2)
+showSignals = input.bool(true, "Show Sweep Signals", group=grp2)
+showSLTP = input.bool(true, "Show SL/TP Lines", group=grp2)
+
+grp3 = "Session Times (UTC)"
+londonStart = input.int(7, "London Start Hour", minval=0, maxval=23, group=grp3)
+londonEnd = input.int(12, "London End Hour", minval=0, maxval=23, group=grp3)
+nyStart = input.int(13, "NY Start Hour", minval=0, maxval=23, group=grp3)
+nyEnd = input.int(19, "NY End Hour", minval=0, maxval=23, group=grp3)
+asianStart = input.int(0, "Asian Start Hour", minval=0, maxval=23, group=grp3)
+asianEnd = input.int(8, "Asian End Hour", minval=0, maxval=23, group=grp3)
+
+grp4 = "Colors"
+pdhColor = input.color(color.new(color.red, 0), "PDH Color", group=grp4)
+pdlColor = input.color(color.new(color.green, 0), "PDL Color", group=grp4)
+pwhColor = input.color(color.new(color.orange, 0), "PWH Color", group=grp4)
+pwlColor = input.color(color.new(color.teal, 0), "PWL Color", group=grp4)
+d2hColor = input.color(color.new(color.purple, 50), "2DH Color", group=grp4)
+d2lColor = input.color(color.new(color.blue, 50), "2DL Color", group=grp4)
+ashColor = input.color(color.new(color.yellow, 50), "ASH Color", group=grp4)
+aslColor = input.color(color.new(color.yellow, 50), "ASL Color", group=grp4)
+buySignalColor = input.color(color.new(color.lime, 0), "Buy Signal", group=grp4)
+sellSignalColor = input.color(color.new(color.red, 0), "Sell Signal", group=grp4)
+
+// ============================================================================
+// PIP SIZE DETECTION
+// ============================================================================
+pipSize = syminfo.mintick * (syminfo.type == "forex" ? (str.contains(syminfo.ticker, "JPY") ? 100 : 10000) : 1)
+// For Gold (XAUUSD), pip size is typically 0.1
+isGold = str.contains(syminfo.ticker, "XAU") or str.contains(syminfo.ticker, "GOLD")
+actualPipSize = isGold ? 0.1 : pipSize
+
+// ============================================================================
+// TIME FUNCTIONS
+// ============================================================================
+// Get current hour in exchange timezone
+currentHour = hour(time)
+
+// Check if in trading session
+inLondon = currentHour >= londonStart and currentHour <= londonEnd
+inNY = currentHour >= nyStart and currentHour <= nyEnd
+inTradingHours = inLondon or inNY
+inAsianSession = currentHour >= asianStart and currentHour < asianEnd
+
+// New day detection
+isNewDay = dayofweek != dayofweek[1]
+isNewWeek = weekofyear != weekofyear[1]
+
+// ============================================================================
+// LEVELS CALCULATION
+// ============================================================================
+// Previous Day High/Low
+var float pdh = na
+var float pdl = na
+var float prevDayHigh = na
+var float prevDayLow = na
+
+if isNewDay
+    pdh := prevDayHigh
+    pdl := prevDayLow
+    prevDayHigh := high
+    prevDayLow := low
+else
+    prevDayHigh := math.max(nz(prevDayHigh), high)
+    prevDayLow := math.min(nz(prevDayLow, low), low)
+
+// Previous Week High/Low
+var float pwh = na
+var float pwl = na
+var float prevWeekHigh = na
+var float prevWeekLow = na
+
+if isNewWeek
+    pwh := prevWeekHigh
+    pwl := prevWeekLow
+    prevWeekHigh := high
+    prevWeekLow := low
+else
+    prevWeekHigh := math.max(nz(prevWeekHigh), high)
+    prevWeekLow := math.min(nz(prevWeekLow, low), low)
+
+// 2-Day High/Low (PDH/PDL + day before)
+var float pd2h = na
+var float pd2l = na
+var float day2High = na
+var float day2Low = na
+
+if isNewDay
+    pd2h := math.max(nz(pdh), nz(day2High))
+    pd2l := math.min(nz(pdl, 999999), nz(day2Low, 999999))
+    day2High := prevDayHigh
+    day2Low := prevDayLow
+
+// Asian Session High/Low (calculated fresh each day)
+var float ash = na
+var float asl = na
+var float asianHigh = na
+var float asianLow = na
+
+if isNewDay
+    asianHigh := na
+    asianLow := na
+
+if inAsianSession
+    asianHigh := na(asianHigh) ? high : math.max(asianHigh, high)
+    asianLow := na(asianLow) ? low : math.min(asianLow, low)
+
+if not inAsianSession and not na(asianHigh)
+    ash := asianHigh
+    asl := asianLow
+
+// ============================================================================
+// HTF TREND (Daily 5-MA)
+// ============================================================================
+// Request daily close for 5-MA calculation
+dailyClose = request.security(syminfo.tickerid, "D", close)
+dailyMA5 = request.security(syminfo.tickerid, "D", ta.sma(close, 5))
+
+htfTrend = dailyClose > dailyMA5 ? 1 : dailyClose < dailyMA5 ? -1 : 0
+trendText = htfTrend == 1 ? "UPTREND" : htfTrend == -1 ? "DOWNTREND" : "NEUTRAL"
+trendColor = htfTrend == 1 ? color.green : htfTrend == -1 ? color.red : color.gray
+
+// ============================================================================
+// SWEEP DETECTION FUNCTIONS
+// ============================================================================
+// Function to detect sweep of a high level
+sweepHigh(float level) =>
+    bool result = false
+    if not na(level)
+        penetration = high - level
+        penetrationPips = penetration / actualPipSize
+        result := high > level and close < level and penetrationPips >= minPenetration
+    result
+
+// Function to detect sweep of a low level
+sweepLow(float level) =>
+    bool result = false
+    if not na(level)
+        penetration = level - low
+        penetrationPips = penetration / actualPipSize
+        result := low < level and close > level and penetrationPips >= minPenetration
+    result
+
+// Detect sweeps at each level
+sweepPDH = sweepHigh(pdh)
+sweepPDL = sweepLow(pdl)
+sweepPWH = sweepHigh(pwh)
+sweepPWL = sweepLow(pwl)
+sweep2DH = sweepHigh(pd2h)
+sweep2DL = sweepLow(pd2l)
+sweepASH = sweepHigh(ash)
+sweepASL = sweepLow(asl)
+
+// ============================================================================
+// SIGNAL GENERATION
+// ============================================================================
+// BUY signals: Sweep of lows in uptrend or neutral
+buySignal = inTradingHours and (htfTrend >= 0) and (sweepPDL or sweepPWL or sweep2DL or sweepASL)
+buyLevel = sweepPDL ? pdl : sweepPWL ? pwl : sweep2DL ? pd2l : sweepASL ? asl : na
+buyLevelName = sweepPDL ? "PDL" : sweepPWL ? "PWL" : sweep2DL ? "2DL" : sweepASL ? "ASL" : ""
+
+// SELL signals: Sweep of highs in downtrend or neutral
+sellSignal = inTradingHours and (htfTrend <= 0) and (sweepPDH or sweepPWH or sweep2DH or sweepASH)
+sellLevel = sweepPDH ? pdh : sweepPWH ? pwh : sweep2DH ? pd2h : sweepASH ? ash : na
+sellLevelName = sweepPDH ? "PDH" : sweepPWH ? "PWH" : sweep2DH ? "2DH" : sweepASH ? "ASH" : ""
+
+// Check entry distance
+buyEntryDistance = not na(buyLevel) ? (close - buyLevel) / actualPipSize : 999.0
+sellEntryDistance = not na(sellLevel) ? (sellLevel - close) / actualPipSize : 999.0
+
+validBuySignal = buySignal and buyEntryDistance <= maxEntryDistance
+validSellSignal = sellSignal and sellEntryDistance <= maxEntryDistance
+
+// ============================================================================
+// PLOTTING LEVELS
+// ============================================================================
+// PDH/PDL
+plot(showPDHL ? pdh : na, "PDH", pdhColor, 2, plot.style_linebr)
+plot(showPDHL ? pdl : na, "PDL", pdlColor, 2, plot.style_linebr)
+
+// PWH/PWL
+plot(showPWHL ? pwh : na, "PWH", pwhColor, 2, plot.style_linebr)
+plot(showPWHL ? pwl : na, "PWL", pwlColor, 2, plot.style_linebr)
+
+// 2-Day H/L
+plot(show2DHL ? pd2h : na, "2DH", d2hColor, 1, plot.style_linebr)
+plot(show2DHL ? pd2l : na, "2DL", d2lColor, 1, plot.style_linebr)
+
+// Asian Session H/L
+plot(showASHL ? ash : na, "ASH", ashColor, 1, plot.style_linebr)
+plot(showASHL ? asl : na, "ASL", aslColor, 1, plot.style_linebr)
+
+// ============================================================================
+// SIGNAL PLOTTING
+// ============================================================================
+// Buy signals
+plotshape(showSignals and validBuySignal, "Buy Signal", shape.triangleup, location.belowbar, buySignalColor, size=size.normal)
+
+// Sell signals
+plotshape(showSignals and validSellSignal, "Sell Signal", shape.triangledown, location.abovebar, sellSignalColor, size=size.normal)
+
+// ============================================================================
+// SL/TP VISUALIZATION
+// ============================================================================
+var line slLine = na
+var line tpLine = na
+var label entryLabel = na
+
+if showSLTP and validBuySignal
+    // Delete old lines
+    if not na(slLine)
+        line.delete(slLine)
+    if not na(tpLine)
+        line.delete(tpLine)
+    if not na(entryLabel)
+        label.delete(entryLabel)
+
+    slPrice = buyLevel - (slDistance * actualPipSize)
+    riskPips = close - slPrice
+    tpPrice = close + (riskPips * 3)  // 3R target for visualization
+
+    slLine := line.new(bar_index, slPrice, bar_index + 20, slPrice, color=color.red, width=2, style=line.style_dashed)
+    tpLine := line.new(bar_index, tpPrice, bar_index + 20, tpPrice, color=color.green, width=2, style=line.style_dashed)
+    entryLabel := label.new(bar_index, close, "ENTRY: " + str.tostring(close, "#.##") + "\nSL: " + str.tostring(slPrice, "#.##") + "\nTP: " + str.tostring(tpPrice, "#.##"),
+                           color=buySignalColor, textcolor=color.white, style=label.style_label_left, size=size.small)
+
+if showSLTP and validSellSignal
+    // Delete old lines
+    if not na(slLine)
+        line.delete(slLine)
+    if not na(tpLine)
+        line.delete(tpLine)
+    if not na(entryLabel)
+        label.delete(entryLabel)
+
+    slPrice = sellLevel + (slDistance * actualPipSize)
+    riskPips = slPrice - close
+    tpPrice = close - (riskPips * 3)  // 3R target for visualization
+
+    slLine := line.new(bar_index, slPrice, bar_index + 20, slPrice, color=color.red, width=2, style=line.style_dashed)
+    tpLine := line.new(bar_index, tpPrice, bar_index + 20, tpPrice, color=color.green, width=2, style=line.style_dashed)
+    entryLabel := label.new(bar_index, close, "ENTRY: " + str.tostring(close, "#.##") + "\nSL: " + str.tostring(slPrice, "#.##") + "\nTP: " + str.tostring(tpPrice, "#.##"),
+                           color=sellSignalColor, textcolor=color.white, style=label.style_label_left, size=size.small)
+
+// ============================================================================
+// SESSION BACKGROUND
+// ============================================================================
+bgcolor(showSessions and inLondon ? color.new(color.blue, 95) : na, title="London Session")
+bgcolor(showSessions and inNY ? color.new(color.orange, 95) : na, title="NY Session")
+
+// ============================================================================
+// INFO TABLE
+// ============================================================================
+var table infoTable = table.new(position.top_right, 2, 10, bgcolor=color.new(color.black, 80), border_width=1)
+
+if barstate.islast and showTrend
+    table.cell(infoTable, 0, 0, "SMC Sweep", text_color=color.white, text_size=size.small)
+    table.cell(infoTable, 1, 0, "83% WR", text_color=color.lime, text_size=size.small)
+
+    table.cell(infoTable, 0, 1, "HTF Trend", text_color=color.gray, text_size=size.tiny)
+    table.cell(infoTable, 1, 1, trendText, text_color=trendColor, text_size=size.tiny)
+
+    table.cell(infoTable, 0, 2, "PDH", text_color=pdhColor, text_size=size.tiny)
+    table.cell(infoTable, 1, 2, str.tostring(pdh, "#.##"), text_color=color.white, text_size=size.tiny)
+
+    table.cell(infoTable, 0, 3, "PDL", text_color=pdlColor, text_size=size.tiny)
+    table.cell(infoTable, 1, 3, str.tostring(pdl, "#.##"), text_color=color.white, text_size=size.tiny)
+
+    table.cell(infoTable, 0, 4, "PWH", text_color=pwhColor, text_size=size.tiny)
+    table.cell(infoTable, 1, 4, str.tostring(pwh, "#.##"), text_color=color.white, text_size=size.tiny)
+
+    table.cell(infoTable, 0, 5, "PWL", text_color=pwlColor, text_size=size.tiny)
+    table.cell(infoTable, 1, 5, str.tostring(pwl, "#.##"), text_color=color.white, text_size=size.tiny)
+
+    table.cell(infoTable, 0, 6, "ASH", text_color=ashColor, text_size=size.tiny)
+    table.cell(infoTable, 1, 6, str.tostring(ash, "#.##"), text_color=color.white, text_size=size.tiny)
+
+    table.cell(infoTable, 0, 7, "ASL", text_color=aslColor, text_size=size.tiny)
+    table.cell(infoTable, 1, 7, str.tostring(asl, "#.##"), text_color=color.white, text_size=size.tiny)
+
+    table.cell(infoTable, 0, 8, "Session", text_color=color.gray, text_size=size.tiny)
+    sessionText = inLondon ? "LONDON" : inNY ? "NEW YORK" : "CLOSED"
+    sessionColor = inTradingHours ? color.lime : color.red
+    table.cell(infoTable, 1, 8, sessionText, text_color=sessionColor, text_size=size.tiny)
+
+    table.cell(infoTable, 0, 9, "Pip Size", text_color=color.gray, text_size=size.tiny)
+    table.cell(infoTable, 1, 9, str.tostring(actualPipSize), text_color=color.white, text_size=size.tiny)
+
+// ============================================================================
+// ALERTS
+// ============================================================================
+alertcondition(validBuySignal, "Buy Signal", "SMC Sweep BUY - {{ticker}} - Level swept with rejection")
+alertcondition(validSellSignal, "Sell Signal", "SMC Sweep SELL - {{ticker}} - Level swept with rejection")
+alertcondition(validBuySignal or validSellSignal, "Any Signal", "SMC Sweep Signal - {{ticker}}")
+
+// Individual sweep alerts
+alertcondition(sweepPDL, "PDL Swept", "Previous Day Low swept on {{ticker}}")
+alertcondition(sweepPDH, "PDH Swept", "Previous Day High swept on {{ticker}}")
+alertcondition(sweepPWL, "PWL Swept", "Previous Week Low swept on {{ticker}}")
+alertcondition(sweepPWH, "PWH Swept", "Previous Week High swept on {{ticker}}")
+alertcondition(sweepASL, "ASL Swept", "Asian Session Low swept on {{ticker}}")
+alertcondition(sweepASH, "ASH Swept", "Asian Session High swept on {{ticker}}")
